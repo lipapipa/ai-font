@@ -110,7 +110,7 @@ def _apply_global_transform(glyph, width: float, slant: float):
 
 
 def generate_advanced(source: str | Path, output_root: str | Path | None = None,
-                      config: AdvancedConfig | None = None) -> Path:
+                      config: AdvancedConfig | None = None, *, draft=False) -> Path:
     """Создаёт result.ttf и параметры/отчёт рядом; исходный TTF не изменяет."""
     start_total = perf_counter()
     config = config or AdvancedConfig()
@@ -126,6 +126,26 @@ def generate_advanced(source: str | Path, output_root: str | Path | None = None,
             raise ValueError("Поддерживаются только статические TrueType TTF с таблицей glyf")
         if not font.getBestCmap():
             raise ValueError("В шрифте отсутствует Unicode cmap")
+        from engine.pixel_grid import compact_module
+        module = compact_module(font)
+        if draft:
+            # Keep complete alphabets for coverage(), GSUB substitutions and
+            # composite dependencies. Never subset a persistent export.
+            from fontTools import subset
+            from engine.language import LATIN, CYRILLIC
+            from engine.preview import LATIN_LINES, CYRILLIC_LINES
+            sample = LATIN + CYRILLIC + ' 0123456789' + ''.join(LATIN_LINES + CYRILLIC_LINES)
+            try:
+                opts = subset.Options()
+                opts.layout_features = ['*']
+                opts.notdef_outline = True
+                cutter = subset.Subsetter(options=opts)
+                cutter.populate(text=sample)
+                cutter.subset(font)
+            except Exception:
+                # Third-party fonts can contain unsupported layout tables.
+                font.close()
+                font = TTFont(source)
         cmap = font.getBestCmap()
         glyphset = font.getGlyphSet()
         em = font["head"].unitsPerEm
@@ -166,9 +186,29 @@ def generate_advanced(source: str | Path, output_root: str | Path | None = None,
         counter_examples = {}  # Для диагностики: одна настройка — разные безопасные масштабы
         interesting = {ch: cmap.get(ord(ch)) for ch in "ABOАВОeqя8"}
         serif_stats = {"ambiguous_stems": 0}
-        weight_stats = {"changed_contours": 0}
+        weight_stats = {"changed_contours": 0, "limited": 0}
         round_stats = {"rounded_points": 0}
         serif_modified_glyphs = set()
+
+        from engine.shape_guard import protected_edit
+        from engine.language import LATIN, CYRILLIC
+        guarded = {cmap.get(ord(c)) for c in LATIN + CYRILLIC + '0123456789'}
+        guard_stats = dict(retried=0, rejected=0, unchecked=0)
+
+        def record_guard(details):
+            guard_stats['retried'] += bool(details.get('guard_retries'))
+            guard_stats['rejected'] += bool(details.get('guard_rejected'))
+            guard_stats['unchecked'] += bool(details.get('unchecked'))
+
+        def ordinary_counter(target, scale, units, details):
+            count = change_counter_size(target, scale, units, stats=details)
+            if not count and (details.get('complexity_skipped') or not details.get('holes_found')):
+                previous = details.copy()
+                details.clear()
+                count = change_filled_counters(target, scale, units, details)
+                if details.get('fallback_error'):
+                    details['complexity_skipped'] = previous.get('complexity_skipped', False)
+            return count
 
         start_glyphs = perf_counter()
         changed_counters = 0
@@ -191,31 +231,34 @@ def generate_advanced(source: str | Path, output_root: str | Path | None = None,
                     effect_skipped["roundness"] += 1
                 if config.serif_style != "none" and name in glyph_to_char and complex_glyph:
                     effect_skipped["serifs"] += 1
+                original = None
+                filled = decorative or complex_glyph
                 if config.weight_scale != 1.0:
                     per_weight_stats = {}
-                    if decorative or complex_glyph:
-                        count = change_filled_weight(glyph, config.weight_scale, em, per_weight_stats)
+                    apply_weight = change_filled_weight if filled else change_weight
+                    if name in guarded:
+                        count, original = protected_edit(glyph, config.weight_scale, em,
+                                                        apply_weight, per_weight_stats)
+                        record_guard(per_weight_stats)
+                    else:
+                        count = apply_weight(glyph, config.weight_scale, em, per_weight_stats)
+                    if filled:
                         filled_stats["weight_glyphs"] += bool(count)
                         filled_stats["errors"] += bool(per_weight_stats.get("fallback_error"))
-                        if not count:
-                            effect_skipped["weight"] += 1
-                    else:
-                        count = change_weight(glyph, config.weight_scale, em, stats=per_weight_stats)
+                    if not count:
+                        effect_skipped["weight"] += 1
                     weight_stats["changed_contours"] += count
+                    weight_stats["limited"] += bool(per_weight_stats.get("weight_limited"))
                 if name in counter_glyph_names and config.counter_scale != 1.0:
-                    # У каждого глифа общий коэффициент для ВСЕХ его отверстий.
-                    # Запоминаем, где он ограничен, но не создаём новые ползунки.
                     per_glyph_stats = {}
-                    if decorative or complex_glyph:
-                        counter_count = change_filled_counters(glyph, config.counter_scale, em, per_glyph_stats)
+                    apply_counter = change_filled_counters if filled else ordinary_counter
+                    if name in guarded:
+                        counter_count, _ = protected_edit(
+                            glyph, config.counter_scale, em, apply_counter, per_glyph_stats,
+                            counter=True, original=original)
+                        record_guard(per_glyph_stats)
                     else:
-                        counter_count = change_counter_size(glyph, config.counter_scale, em, stats=per_glyph_stats)
-                        if not counter_count and (per_glyph_stats.get("complexity_skipped") or not per_glyph_stats.get("holes_found")):
-                            old_stats = per_glyph_stats
-                            per_glyph_stats = {}
-                            counter_count = change_filled_counters(glyph, config.counter_scale, em, per_glyph_stats)
-                            if per_glyph_stats.get("fallback_error"):
-                                per_glyph_stats["complexity_skipped"] = old_stats.get("complexity_skipped", False)
+                        counter_count = apply_counter(glyph, config.counter_scale, em, per_glyph_stats)
                     filled_stats["counter_glyphs"] += bool(per_glyph_stats.get("filled_geometry"))
                     filled_stats["errors"] += bool(per_glyph_stats.get("fallback_error"))
                     changed_counters += counter_count
@@ -362,6 +405,10 @@ def generate_advanced(source: str | Path, output_root: str | Path | None = None,
             "verification": round(validate_seconds, 3),
             "total": round(total_seconds, 3),
         },
+        "compact_module": module,
+        "shape_guard": guard_stats,
+        "draft": draft,
+        "weight_limited_glyphs": weight_stats["limited"],
         "glyphs_total": tested_glyphs,
         "counter_contours_changed": changed_counters,
         "weight_changed_contours": weight_stats["changed_contours"],

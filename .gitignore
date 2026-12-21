@@ -9,3 +9,9 @@ __pycache__/
 .pytest_cache/
 output/
 sessions/
+font-generator-venv/
+.envrc
+*.pem
+*.key
+*.pfx
+.coverage

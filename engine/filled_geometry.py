@@ -108,19 +108,33 @@ def change_filled_weight(glyph, scale, em, stats):
         parts = polygons(ink)
         changed_parts = []
         for p in parts:
+            protected = _major_holes(p, em) if shift > 0 else []
             d = shift
             for _ in range(6):
                 q = p.buffer(d, quad_segs=4, join_style=2, mitre_limit=1.8)
                 # Keep each original connected component in thinning mode,
                 # and prevent major holes from disappearing in thickening.
                 if not q.is_empty and q.area >= p.area*.48 and (d > 0 or len(polygons(q)) == 1):
-                    if d < 0 or all(q.intersection(h).area < h.area*.85 for h in _major_holes(p, em)):
+                    if d < 0 or all(q.intersection(h).area < h.area*.85 for h in protected):
                         break
                 d *= .5
             else:
                 q = p
             changed_parts.append(q)
         out = unary_union(changed_parts)
+        # A local buffer can be valid yet bridge two separate strokes.
+        protected_count = sum(len(_major_holes(p, em)) for p in parts)
+        for attempt in range(5):
+            result = polygons(out)
+            if (len(result) == len(parts)
+                    and sum(len(_major_holes(p, em)) for p in result) >= protected_count):
+                break
+            if attempt == 4:
+                stats['skip_reason'] = 'изменение жирности нарушает связность или закрывает просвет'
+                return 0
+            stats['weight_limited'] = True
+            out = ink.buffer(shift / (2 ** (attempt + 1)), quad_segs=4,
+                             join_style=2, mitre_limit=1.8)
         if abs(out.area-ink.area) < max(1, ink.area*.001): return 0
         if not _write(glyph, out, em): return 0
         stats['filled_geometry'] = True
@@ -135,12 +149,12 @@ def _major_holes(p, em):
     return [h for r in p.interiors if (h := Polygon(r)).area >= (em*.012)**2]
 
 
-def change_filled_counters(glyph, scale, em, stats, _attempt=0):
+def change_filled_counters(glyph, scale, em, stats, _attempt=0, _ink=None):
     """Edit enclosed white regions, including holes formed by overlapping ink."""
     from shapely.geometry import Polygon
     from shapely.ops import unary_union
     try:
-        ink = filled_region(glyph, em)
+        ink = filled_region(glyph, em) if _ink is None else _ink
         parts = polygons(ink)
         stats['contours_total'] = glyph.numberOfContours
         holes = [(p, h) for p in parts for h in _major_holes(p, em)]
@@ -171,8 +185,12 @@ def change_filled_counters(glyph, scale, em, stats, _attempt=0):
                 if delta.area < max(1, h.area*.002): continue
                 removals.append(delta); ratio = math.sqrt(1+delta.area/h.area)
             else:
-                smaller = h.buffer(-d, quad_segs=4, join_style=2, mitre_limit=1.8)
-                if smaller.is_empty or len(polygons(smaller)) != 1 or smaller.area < h.area*.45:
+                for _ in range(4):
+                    smaller = h.buffer(-d, quad_segs=4, join_style=2, mitre_limit=1.8)
+                    if not smaller.is_empty and len(polygons(smaller)) == 1 and smaller.area >= h.area*.45:
+                        break
+                    d *= .5
+                else:
                     continue
                 delta = h.difference(smaller).difference(ink)
                 if delta.area < max(1, h.area*.002): continue
@@ -186,9 +204,10 @@ def change_filled_counters(glyph, scale, em, stats, _attempt=0):
         # If simultaneous expansion would cut a stroke or merge enclosed areas,
         # decline the change instead of emitting damaged lettering.
         result_parts = polygons(out)
-        if len(result_parts) != len(parts):
+        if (len(result_parts) != len(parts) or
+                sum(len(p.interiors) for p in result_parts) != sum(len(p.interiors) for p in parts)):
             if _attempt < 3:
-                count = change_filled_counters(glyph, 1+(scale-1)*.5, em, stats, _attempt+1)
+                count = change_filled_counters(glyph, 1+(scale-1)*.5, em, stats, _attempt+1, ink)
                 if count:
                     stats['limited'] = max(stats.get('limited', 0), len(holes))
                     return count

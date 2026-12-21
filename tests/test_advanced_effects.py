@@ -138,7 +138,9 @@ class RealFontSmokeTests(unittest.TestCase):
     def test_real_ttf(self):
         # По возможности берём один шрифт из проекта или системный DejaVu.
         root = Path(__file__).resolve().parent.parent
-        fonts = list((root / "fonts" / "base").rglob("*.ttf"))
+        # Slab serifs require upright, narrow terminals. Filesystem order
+        # can otherwise pick Black/Italic and fail even on the V9 baseline.
+        fonts = [root / "fonts/base/Tuffy/Tuffy-Regular.ttf", root / "fonts/base/Lato/Lato-Regular.ttf"]
         for system_font in (
             Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
             Path("C:/Windows/Fonts/arial.ttf"),

@@ -275,6 +275,19 @@ def change_counter_size_uniform(glyph,counter_scale:float,em:int=1000,stats:dict
 
     outlines = _flatten(glyph)
     flattened = sum(len(poly) for poly in outlines)
+    approximation_margin = 0.0
+    if flattened > MAX_FLATTENED_POINTS or flattened * flattened > MAX_PAIR_WORK:
+        # Fixed six samples per quadratic oversamples short brush strokes.
+        # Retry measurement only, keeping all original TrueType control points.
+        from engine.filled_geometry import _Pen
+        tolerance = max(.35, em * .00045)
+        pen = _Pen(tolerance)
+        glyph.draw(pen, None)
+        outlines = [ring[:-1] for ring in pen.rings]
+        flattened = sum(map(len, outlines))
+        approximation_margin = 2 * tolerance
+        if stats is not None:
+            stats["adaptive_flatten"] = True
     if flattened > MAX_FLATTENED_POINTS or flattened * flattened > MAX_PAIR_WORK:
         return _skip_complex(stats, "слишком много сегментов кривых для безопасного анализа")
     contours = _contours(glyph)
@@ -340,16 +353,13 @@ def change_counter_size_uniform(glyph,counter_scale:float,em:int=1000,stats:dict
                 continue
             pair = (min(idx, j), max(idx, j))
             if pair not in pair_gaps:
-                pair_gaps[pair] = _polyline_clearance(outlines[idx], outlines[j])
+                pair_gaps[pair] = max(0., _polyline_clearance(outlines[idx], outlines[j]) - approximation_margin)
             minimum = min(minimum, pair_gaps[pair])
         min_gaps[idx] = minimum
 
     if counter_scale > 1:
-        # Для роста отверстия оставляем не меньше 45% исходного
-        # зазора и не меньше 1.8% em. Это немного усиливает эффект
-        # на обычных шрифтах, а абсолютный предел защищает тонкие.
-        # Пользовательский коэффициент
-        # уменьшается НА ВЕСЬ ГЛИФ, а не отдельно на каждое отверстие.
+        # Сохраняем минимум 1.8% em и 45% зазора. Учитываем
+        # округление координат до целых единиц на каждой границе.
         required = {
             i: max(float(em) * .018, gap * .45)
             for i, gap in min_gaps.items()
@@ -361,7 +371,7 @@ def change_counter_size_uniform(glyph,counter_scale:float,em:int=1000,stats:dict
                     continue
                 pair = (min(idx, j), max(idx, j))
                 gap = pair_gaps[pair]
-                minimum = max(required[idx], required.get(j, 0.0))
+                minimum = max(required[idx], required.get(j, 0.0)) + (.71 if j not in holes else 1.42)
                 # Если оба контура — отверстия, оба перемещаются.
                 # Для неподвижного внешнего контура второе слагаемое = 0.
                 movement = radii[idx] + radii.get(j, 0.0)
@@ -400,7 +410,9 @@ def change_counter_size_uniform(glyph,counter_scale:float,em:int=1000,stats:dict
 
     # Точки контуров, включая управляющие off-curve, меняем одной матрицей.
     # Кривые остаются векторными TrueType-кривыми — качество не теряется.
+    changed = 0
     for idx in holes:
+        moved = False
         start,end,_,_ = contours[idx]
         x0,y0,x1,y1=_bbox(outlines[idx])
         cx,cy=(x0+x1)*.5,(y0+y1)*.5
@@ -409,9 +421,17 @@ def change_counter_size_uniform(glyph,counter_scale:float,em:int=1000,stats:dict
             target.coordinates[j]=(round(cx+(x-cx)*effective),
                                    round(cy+(y-cy)*effective))
 
+            moved |= tuple(target.coordinates[j]) != (x, y)
+        changed += int(moved)
+    if stats is not None and changed < len(holes):
+        stats["skipped"] = len(holes) - changed
+        if not changed:
+            stats.update(effective_scale=1.0, skip_reason="нет сдвига после округления")
+    if not changed:
+        return 0
     if use_recovered:
         # Только после успешного применения меняем объект оригинального глифа.
         # caller (advanced_generator.py) продолжит использовать тот же glyph.
         glyph.__dict__.clear()
         glyph.__dict__.update(target.__dict__)
-    return len(holes)
+    return changed

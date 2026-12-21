@@ -59,6 +59,8 @@ class UniversalCounterV5Tests(unittest.TestCase):
     def test_real_fonts_cover_closed_counters(self):
         path = Path('/usr/share/fonts/truetype/lato/Lato-Regular.ttf')
         if not path.exists():
+            path = Path(__file__).resolve().parents[1] / 'fonts/base/Tuffy/Tuffy-Regular.ttf'
+        if not path.exists():
             self.skipTest('Lato отсутствует — тест локального системного шрифта')
         with TTFont(path) as font:
             cmap = font.getBestCmap()

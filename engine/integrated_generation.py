@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from engine.jobs import run_worker, current_job
 from engine.catalog import ROOT, FONTS_DIR
 from engine.advanced_generator import AdvancedConfig
 from engine.language import coverage, missing_chars
@@ -15,7 +16,7 @@ from engine.ttf_validation import validate_ttf
 TIMEOUT = 90
 
 
-def generate_integrated(spec, output_root, parent_version=None):
+def generate_integrated(spec, output_root, parent_version=None, *, draft=False):
     source = (FONTS_DIR / spec['base_font']).resolve()
     if not source.is_relative_to(FONTS_DIR.resolve()):
         raise ValueError('Недопустимый путь исходника')
@@ -29,10 +30,9 @@ def generate_integrated(spec, output_root, parent_version=None):
     with TemporaryDirectory(prefix='.font_work_', dir=output_root) as tmp:
         staging = Path(tmp)
         try:
-            proc = subprocess.run([sys.executable, str(ROOT / 'integrated_worker.py'),
-                str(source), str(staging), json.dumps(config)], cwd=ROOT,
-                capture_output=True, encoding='utf-8', errors='replace', timeout=TIMEOUT,
-                **({'creationflags': subprocess.CREATE_NO_WINDOW} if sys.platform == 'win32' else {}))
+            proc = run_worker([sys.executable, str(ROOT / 'integrated_worker.py'),
+                str(source), str(staging), json.dumps(config)] + (["--draft"] if draft else []), cwd=ROOT,
+                timeout=TIMEOUT)
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f'Генерация превысила {TIMEOUT} секунд; предыдущий TTF сохранён') from exc
         if proc.returncode:
@@ -41,7 +41,15 @@ def generate_integrated(spec, output_root, parent_version=None):
         if len(folders) != 1:
             raise RuntimeError('Движок не создал единственный результат TTF')
         result = folders[0]
-        report = validate_ttf(result, source)
+        report = validate_ttf(result, None if draft else source)
+        if draft:
+            from engine.language import LATIN, CYRILLIC
+            from engine.preview import LATIN_LINES, CYRILLIC_LINES
+            draft_cmap, _ = _get_cmap(result)
+            sample = LATIN + CYRILLIC + " 0123456789" + "".join(LATIN_LINES + CYRILLIC_LINES)
+            if (set(map(ord, sample)) & set(cmap)) - set(draft_cmap):
+                raise ValueError("В черновике потеряны символы предпросмотра")
+            report["draft"] = True
         advanced = json.loads((result.parent / 'advanced_report.json').read_text(encoding='utf-8'))
         report['warnings'].extend(advanced['warnings'])
         covered = coverage(cmap)
@@ -52,5 +60,7 @@ def generate_integrated(spec, output_root, parent_version=None):
         for name, data in [('params.json', params), ('quality_report.json', report)]:
             (result.parent / name).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
         target = output_root / result.parent.name
+        if current_job.get():
+            current_job.get().check()
         result.parent.rename(target)
         return target / 'result.ttf'

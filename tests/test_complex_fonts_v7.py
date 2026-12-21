@@ -65,6 +65,8 @@ class OrnateSafetyTests(unittest.TestCase):
     def test_worker_real_ttf(self):
         source = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
         if not source.is_file():
+            source = Path(__file__).resolve().parents[1] / "fonts/base/Inter/static/Inter_18pt-Regular.ttf"
+        if not source.is_file():
             self.skipTest("Системный DejaVu отсутствует")
         with tempfile.TemporaryDirectory() as folder:
             destination = generate_advanced(source, output_root=folder,

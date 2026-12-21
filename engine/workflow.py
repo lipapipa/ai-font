@@ -6,7 +6,7 @@ from engine.advanced_generator import AdvancedConfig
 from engine.advanced_ai_contract import PARAMETER_HELP
 from pathlib import Path
 
-from engine.catalog import FONTS_DIR, OUTPUT_DIR, list_fonts
+from engine.catalog import FONTS_DIR, OUTPUT_DIR
 from engine.integrated_generation import generate_integrated
 from engine.language import SCRIPTS
 
@@ -35,12 +35,17 @@ def normalize_spec(data: dict) -> dict:
     if not isinstance(base_font, str):
         raise ValueError("base_font должен быть строкой с id шрифта из каталога")
 
-    existing = {p.relative_to(FONTS_DIR).as_posix(): p for p in list_fonts()}
-    if base_font not in existing:
-        raise ValueError(f"Шрифт {base_font!r} не найден в fonts/base")
-
-    if not existing[base_font].resolve().is_relative_to(FONTS_DIR.resolve()):
+    # Resolve one catalog-relative file instead of walking 758 fonts on
+    # every slider event. Reject absolute paths, traversal and Windows ADS.
+    relative = Path(base_font)
+    if (relative.anchor or relative.as_posix() != base_font or ':' in base_font
+            or '..' in relative.parts or relative.suffix.lower() != '.ttf'):
         raise ValueError("Недопустимый путь к шрифту")
+    source = FONTS_DIR / relative
+    if not source.resolve().is_relative_to(FONTS_DIR.resolve()):
+        raise ValueError("Недопустимый путь к шрифту")
+    if not source.is_file():
+        raise ValueError(f"Шрифт {base_font!r} не найден в fonts/base")
     spec = {**DEFAULTS, **data}
     if not isinstance(spec["script"], str) or spec["script"] not in SCRIPTS:
         raise ValueError("script должен быть latin, cyrillic, both или auto")

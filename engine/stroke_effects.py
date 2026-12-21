@@ -54,6 +54,25 @@ def change_weight(glyph, weight_scale: float, em: int = 1000,
         start = end + 1
     outer_area = max(contour_areas, key=abs)
     handed = 1.0 if outer_area > 0 else -1.0
+    # Estimate a safe offset for narrow counters and thin stems before
+    # rounding. A common cap preserves the balance of multi-counter glyphs.
+    start = 0
+    perimeter = 0.0
+    cap = abs(shift)
+    for end, area in zip(glyph.endPtsOfContours, contour_areas):
+        pts = list(coords[start:end+1])
+        start = end + 1
+        length = sum(math.dist(a, b) for a,b in zip(pts, pts[1:] + pts[:1]))
+        perimeter += length
+        if length and abs(area) >= 1 and shift * handed * area < 0:
+            cap = min(cap, .55 * abs(area) / length)
+    if perimeter and abs(sum(contour_areas)) >= 1:
+        # First-order change in ink area is perimeter times offset.
+        # Prevent a +35% request from doubling ink on a light face.
+        cap = min(cap, abs(weight_scale - 1) * abs(sum(contour_areas)) / perimeter)
+    if stats is not None:
+        stats["weight_limited"] = cap < abs(shift)
+    shift = math.copysign(cap, shift)
     start = 0
     for end in glyph.endPtsOfContours:
         indices = list(range(start, end + 1))
