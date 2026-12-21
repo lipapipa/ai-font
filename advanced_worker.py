@@ -17,7 +17,7 @@ from engine.advanced_preview import make_comparison
 
 
 def main() -> int:
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4):
         print("Использование: python advanced_worker.py FONT.ttf CONFIG_JSON", file=sys.stderr)
         return 2
     source = Path(sys.argv[1]).resolve()
@@ -25,7 +25,7 @@ def main() -> int:
     # Даже если сторонняя библиотека напечатает сообщение, stdout остаётся
     # чистым JSON для интерфейса. Диагностика уходит в stderr.
     with redirect_stdout(sys.stderr):
-        result = generate_advanced(source, config=config)
+        result = generate_advanced(source, output_root=sys.argv[3] if len(sys.argv)==4 else None, config=config)
         started = perf_counter()
         preview = make_comparison(source, result, result.parent / "comparison.png")
     report_file = result.parent / "advanced_report.json"

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from engine.jobs import Job, Cancelled
 import os
 import queue
 import threading
@@ -20,6 +21,8 @@ from tkinter import messagebox, ttk
 from PIL import Image
 
 from engine.session_state import FontSession
+from gui.clipboard_actions import attach
+from gui.tasks import counter_detail
 from gui.controls import SliderPanel
 from gui.preview_panel import PreviewPanel
 from gui.tasks import make_draft_preview, read_preview, revise_from_prompt, start_from_prompt, export_current
@@ -28,15 +31,17 @@ from gui.tasks import make_draft_preview, read_preview, revise_from_prompt, star
 class FontEditorWindow(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("AI Font Editor — локальное тестирование")
+        self.title("AI Font Editor V10.1 — локальное тестирование")
         self.geometry("1180x790")
         self.minsize(860, 600)
 
         self.session: FontSession | None = None
+        self.job = self.draft_job = None
         self.busy = False
         self.notifications: queue.Queue = queue.Queue()
         self.preview_serial = 0        # Версии запросов предпросмотра; устаревшие игнорируем.
         self.preview_after_id = None
+        self.detail_mode = False
         self.draft_running = False
 
         style = ttk.Style(self)
@@ -48,7 +53,7 @@ class FontEditorWindow(tk.Tk):
 
         self._build_ui()
         self._set_busy(False)
-        self.after(100, self._drain_results)
+        self.poll_id = self.after(100, self._drain_results)
         self.protocol("WM_DELETE_WINDOW", self._close)
 
     def _build_ui(self):
@@ -65,6 +70,9 @@ class FontEditorWindow(tk.Tk):
 
         self.preview = PreviewPanel(left)
         self.preview.grid(row=0, column=0, sticky="nsew")
+        self.detail_button = ttk.Button(self.preview, text="Показать очко крупно",
+                                        command=self._toggle_detail)
+        self.detail_button.pack(before=self.preview.image_label, anchor="e", pady=(0, 3))
 
         history_frame = ttk.LabelFrame(left, text="История сохранений", padding=8)
         history_frame.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
@@ -100,12 +108,14 @@ class FontEditorWindow(tk.Tk):
         ttk.Label(
             input_frame,
             text="Сначала опиши шрифт. Потом пиши изменения: «убери наклон».",
-            wraplength=320,
+            wraplength=280,
         ).grid(row=0, column=0, sticky="ew", pady=(0, 6))
         self.prompt_box = tk.Text(input_frame, height=6, wrap="word", font=("Segoe UI", 11))
-        self.prompt_box.grid(row=1, column=0, sticky="nsew", pady=(0, 9))
+        self.prompt_box.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(0, 9))
+        self.prompt_paste = attach(self.prompt_box, input_frame)
+        self.prompt_paste.grid(row=0, column=1, sticky="e", pady=(0,6))
         self.send_button = ttk.Button(input_frame, text="Создать шрифт", command=self._send_prompt)
-        self.send_button.grid(row=2, column=0, sticky="ew")
+        self.send_button.grid(row=2, column=0, columnspan=2, sticky="ew")
 
         actions = ttk.Frame(right)
         actions.grid(row=3, column=0, sticky="ew", pady=(10, 0))
@@ -125,19 +135,27 @@ class FontEditorWindow(tk.Tk):
         self.resume_entry = ttk.Entry(resume_box)
         self.resume_entry.grid(row=0, column=0, sticky="ew", padx=(0, 4))
         self.resume_button = ttk.Button(resume_box, text="Открыть", command=self._resume_session)
-        self.resume_button.grid(row=0, column=1)
+        self.id_paste = attach(self.resume_entry, resume_box, session_id=True)
+        self.id_paste.grid(row=0, column=1, padx=(0,4))
+        self.resume_button.grid(row=0, column=2)
         self.session_label = ttk.Label(resume_box, text="ID: —", foreground="#495361")
-        self.session_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(5, 0))
+        self.session_label.grid(row=1, column=0, columnspan=3, sticky="w", pady=(5, 0))
 
         self.status = tk.StringVar(value="Напиши запрос, чтобы получить первый TTF.")
         status_frame = ttk.Frame(self, padding=(13, 6))
         status_frame.grid(row=1, column=0, columnspan=2, sticky="ew")
         self.status_label = ttk.Label(status_frame, textvariable=self.status, wraplength=1050)
+        self.cancel_button = ttk.Button(status_frame, text="Отменить", state="disabled", command=self._cancel)
+        self.cancel_button.pack(side="right")
+        self.indicator = ttk.Progressbar(status_frame, mode="indeterminate", length=95)
+        self.indicator.pack(side="right", padx=8)
         self.status_label.pack(side="left", fill="x", expand=True)
 
     def _set_busy(self, value: bool):
         """Блокируем редактирование, пока ИИ работает со снимком состояния."""
         self.busy = value
+        self.detail_button.configure(state="normal" if self.session and not value else "disabled")
+        self.id_paste.configure(state="disabled" if value else "normal")
         self.sliders.set_enabled(self.session is not None and not value)
         self.send_button.configure(state="disabled" if value else "normal")
         self.send_button.configure(text="Применить правку ИИ" if self.session else "Создать шрифт")
@@ -148,9 +166,16 @@ class FontEditorWindow(tk.Tk):
 
     def _run_background(self, kind: str, fn, *args, **kwargs):
         """Все тяжёлые операции — в фоновом потоке, никогда в Tkinter."""
+        job = Job()
+        if kind == "draft":
+            self.draft_job = job
+        elif kind != "saved":
+            self.job = job
+        if kind != "saved":
+            self.indicator.start(15)
         def runner():
             try:
-                result = fn(*args, **kwargs)
+                result = job.call(fn, *args, **kwargs)
                 self.notifications.put((kind, result, None))
             except Exception as error:
                 self.notifications.put((kind, None, error))
@@ -211,6 +236,7 @@ class FontEditorWindow(tk.Tk):
         """Сохраняем только JSON-черновик в sessions/.../state.json."""
         assert self.session is not None
         values = self.sliders.get_values()
+        eye_changed = values["counter_scale"] != self.session.params["counter_scale"]
         changed = False
         for field, value in values.items():
             changed = self.session.set_slider(field, value) or changed
@@ -220,10 +246,29 @@ class FontEditorWindow(tk.Tk):
             self._update_history()
             self.status.set("Ползунки сохранены в черновик. Версия TTF не создавалась.")
             if schedule_preview:
+                if eye_changed:
+                    self._set_detail(True)
                 self._schedule_draft_preview()
         return changed
 
+    def _set_detail(self, enabled):
+        self.detail_mode = enabled
+        self.detail_button.configure(text="Показать весь текст" if enabled else "Показать очко крупно")
+
+    def _toggle_detail(self):
+        if self.session and not self.busy:
+            self._set_detail(not self.detail_mode)
+            self._schedule_draft_preview()
+
+    def _cancel(self):
+        if self.job and self.job.running.is_set():
+            self.job.cancel()
+        elif self.draft_job:
+            self._invalidate_previews()
+
     def _invalidate_previews(self):
+        if self.draft_job:
+            self.draft_job.cancel()
         self.preview_serial += 1
         if self.preview_after_id is not None:
             self.after_cancel(self.preview_after_id)
@@ -233,9 +278,9 @@ class FontEditorWindow(tk.Tk):
         """После отпускания ползунка ждём 550 мс и строим точный TTF-превью."""
         self._invalidate_previews()
         serial = self.preview_serial
-        self.preview.set_note("Обновляем предпросмотр после изменения ползунка…")
+        self.preview.set_note("Сравниваем просветы…" if self.detail_mode else "Обновляем текст…")
         self.preview_after_id = self.after(
-            550, lambda: self._run_draft_preview(serial)
+            160 if self.detail_mode else 550, lambda: self._run_draft_preview(serial)
         )
 
     def _run_draft_preview(self, serial: int):
@@ -243,16 +288,19 @@ class FontEditorWindow(tk.Tk):
         if self.busy or not self.session or serial != self.preview_serial:
             return
         if self.draft_running:
-            self.preview_after_id = self.after(550, lambda: self._run_draft_preview(serial))
+            self.preview_after_id = self.after(100, lambda: self._run_draft_preview(serial))
             return
         self.draft_running = True
         snapshot = self.session.params
-        self._run_background("draft", self._produce_draft_preview, snapshot, serial)
+        self._run_background("draft", self._produce_draft_preview, snapshot, serial, self.detail_mode)
 
     @staticmethod
-    def _produce_draft_preview(snapshot: dict, serial: int):
+    def _produce_draft_preview(snapshot: dict, serial: int, detail=False):
         """Возвращаем serial вместе с изображением для отсечения старых задач."""
-        return serial, make_draft_preview(snapshot)
+        if detail:
+            image, note = counter_detail(snapshot)
+            return serial, image, "Сверху 1,00 · снизу ползунок. " + note
+        return serial, make_draft_preview(snapshot), "Предпросмотр текста"
 
     @staticmethod
     def _read_saved_preview(ttf_path: Path, serial: int):
@@ -264,15 +312,29 @@ class FontEditorWindow(tk.Tk):
             while True:
                 kind, payload, error = self.notifications.get_nowait()
                 if kind == "draft":
+                    self.draft_job = None
+                elif kind != "saved":
+                    self.job = None
+                if isinstance(error, Cancelled):
+                    if kind == "draft":
+                        self.draft_running = False
+                        if not self.busy and not self.preview_after_id:
+                            self.preview.set_note("Предпросмотр отменён")
+                    else:
+                        self._set_busy(False)
+                        self.status.set(str(error))
+                    continue
+                if kind == "draft":
                     self.draft_running = False
-                    # payload: (serial, PIL Image) — оформляется в _run_draft_preview.
+
                     if error is not None:
                         if not self.busy and self.session:
                             self.status.set(f"Ошибка предпросмотра черновика: {error}")
+                            self.preview.set_note("Предпросмотр не обновлён")
                     else:
-                        serial, picture = payload
+                        serial, picture, note = payload
                         if serial == self.preview_serial and not self.busy:
-                            self.preview.set_picture(picture, "Черновик ползунков — TTF в историю не сохранён")
+                            self.preview.set_picture(picture, note)
                 elif kind == "saved":
                     if error is not None:
                         self.status.set(f"Не получилось открыть прошлый предпросмотр: {error}")
@@ -305,9 +367,14 @@ class FontEditorWindow(tk.Tk):
                             self.prompt_box.delete("1.0", "end")
         except queue.Empty:
             pass
-        self.after(120, self._drain_results)
+        if not (self.job or self.draft_job):
+            self.indicator.stop()
+        active = self.job or self.draft_job
+        self.cancel_button.configure(state="normal" if active and active.running.is_set() else "disabled")
+        self.poll_id = self.after(120, self._drain_results)
 
     def _load_from_session(self, picture: Image.Image):
+        self._set_detail(False)
         assert self.session is not None
         self.sliders.set_values(self.session.params)
         self.font_label.configure(text="Исходный: " + self.session.params["base_font"])
@@ -361,7 +428,8 @@ class FontEditorWindow(tk.Tk):
         self._update_history()
         self._set_busy(False)
         self.status.set("Сессия восстановлена из sessions/.../state.json")
-        if session.needs_export:
+        self._set_detail(session.params["counter_scale"] != 1)
+        if session.needs_export or self.detail_mode:
             self._schedule_draft_preview()
         else:
             self._run_background("saved", self._read_saved_preview, session.latest_ttf, self.preview_serial)
@@ -371,6 +439,7 @@ class FontEditorWindow(tk.Tk):
             return
         self._invalidate_previews()
         self.session = None
+        self._set_detail(False)
         self.preview.image = None
         self.preview.tk_image = None
         self.preview.image_label.configure(image="", text="Опиши новый шрифт")
@@ -398,5 +467,8 @@ class FontEditorWindow(tk.Tk):
         messagebox.showerror("Не удалось выполнить действие", str(error))
 
     def _close(self):
+        self.after_cancel(self.poll_id)
         self._invalidate_previews()
+        if self.job:
+            self.job.cancel()
         self.destroy()

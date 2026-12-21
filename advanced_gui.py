@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import json
 import subprocess
+from tempfile import TemporaryDirectory
+from engine.jobs import Job, Cancelled, run_worker, current_job
+from engine.ttf_validation import validate_ttf
 import sys
 import tkinter as tk
 from dataclasses import asdict
@@ -19,6 +22,7 @@ from PIL import Image, ImageTk
 
 from engine.advanced_generator import AdvancedConfig, ROOT
 
+OUTPUT_ROOT = ROOT / "output"
 FONT_FOLDER = ROOT / "fonts" / "base"
 CONFIG_FILE = ROOT / "advanced_config.json"
 
@@ -32,15 +36,24 @@ LARGE_FONT_TIMEOUT_SECONDS = 90
 class AdvancedEditor(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("AI Font Generator — новые параметры (эксперимент)")
+        self.title("AI Font Generator V10 — ручной редактор")
         self.geometry("1330x800")
         self.minsize(900, 620)
         self.executor = ThreadPoolExecutor(max_workers=1)
         self.pending = None
+        self.check_id = None
         self.picture = None  # PhotoImage необходимо хранить, иначе Tkinter удалит рисунок
 
         self.font_paths = sorted(FONT_FOLDER.rglob("*.ttf"))
-        self.font_names = [str(p.relative_to(FONT_FOLDER)).replace("\\", "/") for p in self.font_paths]
+        self.font_names = [p.relative_to(FONT_FOLDER).as_posix() for p in self.font_paths]
+        catalog = ROOT / "font_catalog.json"
+        if catalog.exists():
+            try:
+                excluded = {item["id"] for item in json.loads(catalog.read_text("utf8"))
+                            if not item["can_generate"]}
+                self.font_names = [n for n in self.font_names if n not in excluded]
+            except (ValueError, KeyError, TypeError):
+                pass
         self.font_name = tk.StringVar()
         if self.font_names:
             preferred = next((p for p in self.font_names if "tuffy-regular" in p.lower()), None)
@@ -130,6 +143,11 @@ class AdvancedEditor(tk.Tk):
         ttk.Label(right, textvariable=self.status_var, wraplength=830).pack(anchor="w", padx=12, pady=5)
         row = ttk.Frame(right)
         row.pack(fill="x", padx=12, pady=12)
+        self.job = None
+        self.indicator = ttk.Progressbar(row, mode="indeterminate", length=95)
+        self.indicator.pack(side="right", padx=5)
+        self.stop_button = ttk.Button(row, text="Отменить", state="disabled", command=self._cancel)
+        self.stop_button.pack(side="right")
         self.generate_button = ttk.Button(row, text="Сгенерировать и сравнить", command=self._start)
         self.generate_button.pack(side="left", padx=(0, 12))
         ttk.Button(row, text="Сохранить JSON настроек", command=self._save_config).pack(side="left")
@@ -176,8 +194,11 @@ class AdvancedEditor(tk.Tk):
             return
         self.generate_button.configure(state="disabled")
         self.status_var.set("Генерируем TTF и PNG в отдельном процессе...")
-        self.pending = self.executor.submit(self._work, source, config)
-        self.after(150, self._check)
+        self.job = Job()
+        self.indicator.start(15)
+        self.stop_button.configure(state="normal")
+        self.pending = self.executor.submit(self.job.call, self._work, source, config)
+        self.check_id = self.after(150, self._check)
 
     @staticmethod
     def _work(source, config):
@@ -196,31 +217,42 @@ class AdvancedEditor(tk.Tk):
                         timeout = LARGE_FONT_TIMEOUT_SECONDS
             except Exception:
                 pass  # The worker reports invalid TTF files itself.
-        try:
-            finished = subprocess.run(
-                command, cwd=ROOT, capture_output=True, text=True,
-                encoding="utf-8", errors="replace",
-                timeout=timeout, check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(
-                f"Генерация остановлена после {timeout} секунд. "
-                "У выбранного декоративного шрифта слишком сложные контуры. "
-                "Попробуй другой шрифт или настройки без засечек."
-            ) from exc
-        if finished.returncode != 0:
-            detail = (finished.stderr or finished.stdout).strip()
-            raise RuntimeError("Ошибка генератора:\n" + detail[-1600:])
-        try:
+        output = OUTPUT_ROOT
+        output.mkdir(exist_ok=True)
+        with TemporaryDirectory(dir=output, prefix=".manual_") as tmp:
+            try:
+                finished = run_worker(command + [tmp], cwd=ROOT, timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(f"Генерация остановлена после {timeout} секунд.") from exc
+            if finished.returncode:
+                raise RuntimeError((finished.stderr or finished.stdout)[-1600:])
             payload = json.loads(finished.stdout)
-            return Path(payload["ttf"]), Path(payload["preview"]), payload["report"]
-        except (ValueError, KeyError) as exc:
-            raise RuntimeError("Генератор вернул некорректный результат") from exc
+            result = Path(payload["ttf"])
+            image = Path(payload["preview"])
+            if result.parent.parent.resolve() != Path(tmp).resolve() or image.parent != result.parent:
+                raise ValueError("Неверная папка результата")
+            report = validate_ttf(result, source)
+            result.with_name("quality_report.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+            if current_job.get():
+                current_job.get().check()
+            target = output / result.parent.name
+            result.parent.rename(target)
+            return target / result.name, target / image.name, payload["report"]
+
+    def _cancel(self):
+        if self.job:
+            self.job.cancel()
+            self.stop_button.configure(state="disabled")
 
     def _check(self):
         if not self.pending.done():
-            self.after(150, self._check)
+            self.check_id = self.after(150, self._check)
             return
+        self.check_id = None
+        self.indicator.stop()
+        self.job = None
+        self.stop_button.configure(state="disabled")
         task = self.pending
         self.pending = None
         self.generate_button.configure(state="normal")
@@ -289,12 +321,17 @@ class AdvancedEditor(tk.Tk):
                 f"Изменено внутренних контуров: {report['counter_contours_changed']}; "
                 f"засечек добавлено: {report['serifs_added']}" + extra
             )
+        except Cancelled:
+            self.status_var.set("Генерация отменена. Предыдущий результат сохранён.")
         except Exception as error:
             self.status_var.set("Ошибка генерации: " + str(error))
             messagebox.showerror("Генерация не удалась", str(error))
 
     def _close(self):
         # Не блокируем окно ожиданием чужого потока.
+        if self.check_id is not None:
+            self.after_cancel(self.check_id)
+        self._cancel()
         self.executor.shutdown(wait=False, cancel_futures=True)
         self.destroy()
 

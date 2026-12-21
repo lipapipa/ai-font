@@ -6,6 +6,8 @@
 """
 
 import json
+from functools import lru_cache
+from engine.jobs import current_job
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -64,11 +66,58 @@ def make_draft_preview(current: dict) -> Image.Image:
     На диске остаётся JSON рабочего состояния из FontSession.set_slider().
     """
     spec = normalize_spec(current)
+    if "base_font" not in spec:
+        return _render(spec)
+    source = FONTS_DIR / spec["base_font"]
+    meta = source.stat()
+    key = json.dumps(spec, sort_keys=True, ensure_ascii=False)
+    return _cached(key, meta.st_mtime_ns, meta.st_size).copy()
+
+
+@lru_cache(maxsize=8)
+def _cached(key, modified, size):
+    return _render(json.loads(key))
+
+
+def _render(spec):
     with TemporaryDirectory(prefix="ai_font_draft_") as tmp:
-        result = generate_integrated(spec, Path(tmp))
-        return read_preview(result)
+        result = generate_integrated(spec, Path(tmp), draft=True)
+        image = read_preview(result)
+        if current_job.get():
+            current_job.get().check()
+        return image
 
 
 def export_current(session):
     ttf, generated = session.save_current()
     return read_preview(ttf), "Ручное сохранение." + _effect_summary(ttf), generated
+
+
+def counter_detail(current):
+    spec = normalize_spec(current)
+    stat = (FONTS_DIR / spec['base_font']).stat()
+    image, note = _detail_cached(json.dumps(spec,sort_keys=True),stat.st_mtime_ns,stat.st_size)
+    return image.copy(), note
+
+
+@lru_cache(maxsize=8)
+def _detail_cached(key, modified, size):
+    import sys
+    from engine.jobs import run_worker
+    from engine.catalog import ROOT
+    with TemporaryDirectory(prefix="counter_detail_") as tmp:
+        proc = run_worker([sys.executable, "-X", "utf8", str(ROOT/"counter_detail.py"), key, tmp],
+                          cwd=ROOT, timeout=40)
+        if proc.returncode:
+            raise RuntimeError(proc.stderr[-500:])
+        info = json.loads((Path(tmp)/"info.json").read_text("utf8"))
+        with Image.open(Path(tmp)/'detail.png') as img:
+            image = img.copy()
+        changed = ' '.join(info['changed'])
+        if changed:
+            note = 'Изменились ' + changed
+        elif json.loads(key)['counter_scale'] == 1:
+            note = 'Установлено исходное значение'
+        else:
+            note = 'В образце нет видимого сдвига. Возможна защита тонких штрихов.'
+        return image, note

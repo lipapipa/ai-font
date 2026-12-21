@@ -15,6 +15,7 @@ class SliderPanel(ttk.LabelFrame):
     def __init__(self, parent, on_release):
         super().__init__(parent, text='Параметры шрифта', padding=6)
         self.variables, self.scales, self.labels = {}, {}, {}
+        self.counter_buttons = []
         self._loading = False
         self.columnconfigure(0, weight=1)
         tabs = ttk.Notebook(self)
@@ -42,8 +43,22 @@ class SliderPanel(ttk.LabelFrame):
                 scale.grid(row=row+1,column=0,columnspan=2,sticky='ew',pady=(0,3))
                 scale.bind('<ButtonRelease-1>',lambda e:on_release())
                 scale.bind('<KeyRelease>',lambda e:on_release())
+            if title == 'Форма':
+                box = ttk.Frame(frame)
+                box.grid(row=6,column=0,columnspan=2,sticky='ew',pady=(4,0))
+                for factor in (.70,1.00,1.30):
+                    button = ttk.Button(box, text=f'{factor:.2f}'.replace('.', ','),
+                        command=lambda k=factor:self._preset(k,on_release), width=7)
+                    button.pack(side='left',padx=(0,5))
+                    self.counter_buttons.append(button)
+                ttk.Label(box,text='Размер очка').pack(side='left')
         self.set_values(DEFAULTS)
         self.set_enabled(False)
+
+    def _preset(self, value, on_release):
+        self.variables['counter_scale'].set(value)
+        self._update_label('counter_scale')
+        on_release()
 
     def _update_label(self, field):
         if not self._loading and field in self.labels:
@@ -65,5 +80,6 @@ class SliderPanel(ttk.LabelFrame):
         for f in self.labels:self._update_label(f)
 
     def set_enabled(self, enabled):
+        for b in self.counter_buttons: b.configure(state='normal' if enabled else 'disabled')
         for s in self.scales.values():s.configure(state='normal' if enabled else 'disabled')
         self.style_choice.configure(state='readonly' if enabled else 'disabled')
